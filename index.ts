@@ -311,7 +311,7 @@ function footerState(store: MonitorStore, ownerSession: string): FooterState | u
 function setFooter(ctx: ExtensionContext, state: FooterState | undefined): void {
   const name = state?.name ? `  ${state.name}` : "";
   if (state?.status === "running") {
-    ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("warning", `[•]   running${name}`));
+    ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("thinkingHigh", `[•]   running${name}`));
   } else if (state?.status === "done") {
     ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("success", `[✓]   done${name}`));
   } else if (state?.status === "error") {
