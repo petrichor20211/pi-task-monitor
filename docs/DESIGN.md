@@ -14,7 +14,7 @@
 4. 任务仍在运行时，Agent 为同一个 monitor 设置下次检查时间。
 5. 任务结束后，Agent 完成 monitor，并记录 `done` 或 `error`；不再需要检查时取消 monitor。
 
-一个长任务始终对应一个 monitor ID。
+一个长任务始终对应一个内部 monitor ID，并使用唯一任务名称进行 Agent 操作和 TUI 显示。
 
 ## Agent 工具
 
@@ -51,7 +51,7 @@ task_monitor
 ```json
 {
   "action": "reschedule",
-  "id": "tm_a3f82c",
+  "name": "hotword-pre-asr-e2e",
   "after": "5m"
 }
 ```
@@ -61,7 +61,7 @@ task_monitor
 ```json
 {
   "action": "complete",
-  "id": "tm_a3f82c",
+  "name": "hotword-pre-asr-e2e",
   "result": "done"
 }
 ```
@@ -94,7 +94,7 @@ scheduled → delivering → waiting → scheduled
 
 ## 唤醒
 
-Monitor 到期时先原子声明本次检查，再向 Pi 注入包含内部 monitor ID 的检查消息。TUI 使用任务名称渲染到期消息：
+Monitor 到期时先原子声明本次检查，再向 Pi 注入包含任务名称的检查消息。TUI 使用任务名称渲染到期消息：
 
 ```text
 [•]   due  hotword-pre-asr-e2e

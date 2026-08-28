@@ -73,8 +73,8 @@ type FooterState = {
 
 const TaskMonitorParams = Type.Object({
   action: StringEnum(["start", "reschedule", "complete", "cancel", "list"] as const),
-  id: Type.Optional(Type.String({ description: "Existing monitor ID" })),
-  name: Type.Optional(Type.String({ description: "Short task name for a new monitor" })),
+  id: Type.Optional(Type.String({ description: "Internal compatibility handle for an existing monitor" })),
+  name: Type.Optional(Type.String({ description: "Task name; required for start and used to select an existing monitor" })),
   after: Type.Optional(Type.String({ description: "Delay before the next check, such as 30s, 2m, 1h, or 1d" })),
   maxChecks: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum delivered checks; defaults to 10" })),
   prompt: Type.Optional(Type.String({ description: "Instructions for checking the task" })),
@@ -273,10 +273,17 @@ function createMonitorId(store: MonitorStore): string {
   throw new Error("Could not allocate a unique monitor ID");
 }
 
-function findOwnedMonitor(store: MonitorStore, id: string, ownerSession: string): Monitor {
-  const monitor = store.monitors.find((candidate) => candidate.id === id && candidate.ownerSession === ownerSession);
-  if (!monitor) throw new Error("Active monitor was not found in the current session");
-  return monitor;
+function findOwnedMonitor(
+  store: MonitorStore,
+  ownerSession: string,
+  selector: { id?: string; name?: string },
+): Monitor {
+  let candidates = store.monitors.filter((monitor) => monitor.ownerSession === ownerSession);
+  if (selector.id?.trim()) candidates = candidates.filter((monitor) => monitor.id === selector.id!.trim());
+  else if (selector.name?.trim()) candidates = candidates.filter((monitor) => monitor.name === selector.name!.trim());
+  if (candidates.length === 0) throw new Error("Active monitor was not found in the current session");
+  if (candidates.length > 1) throw new Error("Multiple active monitors match; provide the task name");
+  return candidates[0]!;
 }
 
 function clearClaim(monitor: Monitor): void {
@@ -315,11 +322,11 @@ function setFooter(ctx: ExtensionContext, state: FooterState | undefined): void 
 }
 
 function dueMessage(monitor: Monitor): string {
-  return `[task-monitor ${monitor.id} due]\n\n${monitor.prompt}\n\n检查后调用 task_monitor：\n- 仍在运行：reschedule，同一个 id\n- 正常结束：complete，result 为 done\n- 异常结束：complete，result 为 error\n- 终止监控：cancel`;
+  return `[task-monitor due]\n\ntask: ${monitor.name}\n\n${monitor.prompt}\n\n检查后调用 task_monitor，并使用任务名称 ${monitor.name}：\n- 仍在运行：reschedule\n- 正常结束：complete，result 为 done\n- 异常结束：complete，result 为 error\n- 终止监控：cancel`;
 }
 
 function formatMonitor(monitor: Monitor): string {
-  return `${monitor.id}  ${monitor.name}  ${monitor.status}\ndue: ${monitor.dueAt}\nchecks: ${monitor.checkCount}/${monitor.maxChecks}`;
+  return `${monitor.name}  ${monitor.status}\ndue: ${monitor.dueAt}\nchecks: ${monitor.checkCount}/${monitor.maxChecks}`;
 }
 
 export default function taskMonitorExtension(pi: ExtensionAPI) {
@@ -493,11 +500,11 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "task_monitor",
     label: "Task Monitor",
-    description: "Schedule repeated Agent wake-ups for a long-running task. Reuse one monitor ID until the task ends.",
+    description: "Schedule repeated Agent wake-ups for a named long-running task. Reuse the task name until it ends.",
     promptSnippet: "Schedule and continue checks for long-running tasks",
     promptGuidelines: [
       "Use task_monitor start after launching a long-running task that needs a later check.",
-      "When a task_monitor due message arrives, inspect the task, then reschedule the same monitor or complete it with result done/error.",
+      "When a task_monitor due message arrives, inspect the task, then reschedule or complete it using the same task name.",
     ],
     parameters: TaskMonitorParams,
     executionMode: "sequential",
@@ -514,6 +521,9 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
           const dueAt = dueAfter(params.after);
           const maxChecks = params.maxChecks ?? DEFAULT_MAX_CHECKS;
           const monitor = await mutateStore((store) => {
+            if (store.monitors.some((candidate) => candidate.ownerSession === ownerSession && candidate.name === name)) {
+              throw new Error(`An active monitor already uses the task name ${name}`);
+            }
             const created: Monitor = {
               id: createMonitorId(store),
               name,
@@ -528,18 +538,17 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
             store.monitors.push(created);
             return { ...created };
           }, signal);
-          text = `Started ${monitor.id}; next check at ${monitor.dueAt}`;
+          text = `Started ${monitor.name}; next check at ${monitor.dueAt}`;
           details = { action: "start", monitor };
           break;
         }
 
         case "reschedule": {
-          const id = requiredText(params.id, "id");
           const dueAt = dueAfter(params.after);
           const outcome = await mutateStore((store) => {
-            const monitor = findOwnedMonitor(store, id, ownerSession);
+            const monitor = findOwnedMonitor(store, ownerSession, { id: params.id, name: params.name });
             if (monitor.checkCount >= monitor.maxChecks) {
-              removeMonitor(store, id);
+              removeMonitor(store, monitor.id);
               recordResult(store, ownerSession, "error", monitor.name);
               return { result: "error" as const, name: monitor.name };
             }
@@ -549,40 +558,38 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
             return { monitor: { ...monitor } };
           }, signal);
           if ("result" in outcome) {
-            text = `${id} reached maxChecks and ended with error`;
+            text = `${outcome.name} reached maxChecks and ended with error`;
             details = { action: "reschedule", name: outcome.name, result: "error" };
           } else {
-            text = `Rescheduled ${id}; next check at ${outcome.monitor.dueAt}`;
+            text = `Rescheduled ${outcome.monitor.name}; next check at ${outcome.monitor.dueAt}`;
             details = { action: "reschedule", monitor: outcome.monitor };
           }
           break;
         }
 
         case "complete": {
-          const id = requiredText(params.id, "id");
           if (!params.result) throw new Error("result is required for complete");
           const name = await mutateStore((store) => {
-            const monitor = findOwnedMonitor(store, id, ownerSession);
-            removeMonitor(store, id);
+            const monitor = findOwnedMonitor(store, ownerSession, { id: params.id, name: params.name });
+            removeMonitor(store, monitor.id);
             recordResult(store, ownerSession, params.result!, monitor.name);
             return monitor.name;
           }, signal);
-          text = `Completed ${id} with result ${params.result}`;
+          text = `Completed ${name} with result ${params.result}`;
           details = { action: "complete", name, result: params.result };
           break;
         }
 
         case "cancel": {
-          const id = requiredText(params.id, "id");
           const name = await mutateStore((store) => {
-            const monitor = findOwnedMonitor(store, id, ownerSession);
-            removeMonitor(store, id);
+            const monitor = findOwnedMonitor(store, ownerSession, { id: params.id, name: params.name });
+            removeMonitor(store, monitor.id);
             if (!store.monitors.some((candidate) => candidate.ownerSession === ownerSession)) {
               delete store.sessionResults[ownerSession];
             }
             return monitor.name;
           }, signal);
-          text = `Cancelled ${id}`;
+          text = `Cancelled ${name}`;
           details = { action: "cancel", name };
           break;
         }
