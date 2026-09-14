@@ -21,7 +21,7 @@ task_monitor
 Actions:
 
 - `start`: create a monitor with `name`, `after`, `prompt`, and optional `maxChecks`
-- `reschedule`: schedule the next check for the same monitor
+- `reschedule`: schedule the next check for the same monitor; optionally replace `prompt`
 - `complete`: finish with `result: "done"` or `result: "error"`
 - `cancel`: stop a monitor
 - `list`: list active monitors for the current session
@@ -37,6 +37,12 @@ Example:
   "prompt": "Use remote to inspect the process, exit code, log, and output artifacts."
 }
 ```
+
+## Delivery timing
+
+When Pi is idle, due checks start a turn. While Pi is busy, checks remain in the monitor store until a turn ends (including its tool calls). The extension revalidates the monitor and sends at most one due check per boundary via steering, rather than building a follow-up backlog. Pending user messages take priority; a running tool is not interrupted.
+
+A response ending with an error or abort pauses delivery until the next agent run or session reload. `reschedule` keeps the previous prompt unless a new non-empty `prompt` is supplied.
 
 ## TUI status
 

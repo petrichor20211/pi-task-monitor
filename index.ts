@@ -77,7 +77,7 @@ const TaskMonitorParams = Type.Object({
   name: Type.Optional(Type.String({ description: "Task name; required for start and used to select an existing monitor" })),
   after: Type.Optional(Type.String({ description: "Delay before the next check, such as 30s, 2m, 1h, or 1d" })),
   maxChecks: Type.Optional(Type.Integer({ minimum: 1, description: "Maximum delivered checks; defaults to 10" })),
-  prompt: Type.Optional(Type.String({ description: "Instructions for checking the task" })),
+  prompt: Type.Optional(Type.String({ description: "Instructions for checking the task; replaces existing instructions on reschedule" })),
   result: Type.Optional(StringEnum(["done", "error"] as const)),
 });
 
@@ -334,13 +334,20 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
   let currentCtx: ExtensionContext | undefined;
   let currentSession: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let nextWakeAt: number | undefined;
+  let dueProcessing: Promise<void> = Promise.resolve();
+  let deliveryPaused = false;
   let generation = 0;
   const knownNames = new Map<string, string>();
 
   const clearTimer = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
+    nextWakeAt = undefined;
   };
+
+  const canDeliver = (ctx: ExtensionContext, atTurnEnd: boolean): boolean =>
+    !deliveryPaused && !ctx.hasPendingMessages() && (atTurnEnd || ctx.isIdle());
 
   const scheduleFromStore = (store: MonitorStore, ownerSession: string, expectedGeneration: number) => {
     clearTimer();
@@ -354,7 +361,11 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
       }
     }
     if (wakeTimes.length === 0) return;
-    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, Math.min(...wakeTimes) - now));
+    nextWakeAt = Math.min(...wakeTimes);
+    // Keep overdue work in the store while busy, rather than spinning a zero-delay
+    // timer or putting an irrevocable snapshot in Pi's follow-up queue.
+    if (deliveryPaused || (nextWakeAt <= now && (!currentCtx || !canDeliver(currentCtx, false)))) return;
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, nextWakeAt - now));
     timer = setTimeout(() => {
       timer = undefined;
       if (generation !== expectedGeneration) return;
@@ -364,8 +375,9 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
   };
 
   const refresh = async (ctx: ExtensionContext, expectedGeneration = generation): Promise<void> => {
+    if (generation !== expectedGeneration) return;
     const ownerSession = sessionKey(ctx);
-    if (!ownerSession || generation !== expectedGeneration) {
+    if (!ownerSession) {
       setFooter(ctx, undefined);
       clearTimer();
       return;
@@ -380,35 +392,47 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
   const markDeliveryError = async (monitor: Monitor, message: string): Promise<void> => {
     await mutateStore((store) => {
       const current = store.monitors.find((candidate) => candidate.id === monitor.id);
-      if (!current || current.status !== "delivering" || current.claimExecutor !== executorId) return;
+      if (!current || current.status !== "delivering" || current.claimExecutor !== executorId
+        || current.claimedAt !== monitor.claimedAt || current.checkCount !== monitor.checkCount) return;
       removeMonitor(store, current.id);
       recordResult(store, current.ownerSession, "error", current.name);
     });
     console.error(`[task-monitor] Failed to deliver ${monitor.id}: ${message}`);
   };
 
-  const deliverClaimed = async (monitor: Monitor, expectedGeneration: number): Promise<void> => {
+  const deliverClaimed = async (monitor: Monitor, expectedGeneration: number, atTurnEnd: boolean): Promise<void> => {
     if (generation !== expectedGeneration || currentSession !== monitor.ownerSession) return;
     try {
-      pi.sendMessage(
-        {
-          customType: MESSAGE_TYPE,
-          content: dueMessage(monitor),
-          display: true,
-          details: {
-            id: monitor.id,
-            name: monitor.name,
-            prompt: monitor.prompt,
-            checkCount: monitor.checkCount,
-            maxChecks: monitor.maxChecks,
-            dueAt: monitor.dueAt,
-          },
-        },
-        { deliverAs: "followUp", triggerTurn: true },
-      );
       await mutateStore((store) => {
         const current = store.monitors.find((candidate) => candidate.id === monitor.id);
-        if (!current || current.status !== "delivering" || current.claimExecutor !== executorId) return;
+        if (!current || current.status !== "delivering" || current.claimExecutor !== executorId
+          || current.claimedAt !== monitor.claimedAt || current.checkCount !== monitor.checkCount
+          || current.ownerSession !== monitor.ownerSession) return;
+        // State and eligibility can change while acquiring the lock. Revalidate
+        // immediately before sending, without an await between the check and send.
+        if (generation !== expectedGeneration || currentSession !== monitor.ownerSession
+          || !currentCtx || !canDeliver(currentCtx, atTurnEnd)) {
+          current.status = "scheduled";
+          current.checkCount -= 1;
+          clearClaim(current);
+          return;
+        }
+        pi.sendMessage(
+          {
+            customType: MESSAGE_TYPE,
+            content: dueMessage(current),
+            display: true,
+            details: {
+              id: current.id,
+              name: current.name,
+              prompt: current.prompt,
+              checkCount: current.checkCount,
+              maxChecks: current.maxChecks,
+              dueAt: current.dueAt,
+            },
+          },
+          { deliverAs: "steer", triggerTurn: true },
+        );
         current.status = "waiting";
         clearClaim(current);
       });
@@ -417,13 +441,20 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
     }
   };
 
-  const processDue = async (expectedGeneration: number): Promise<void> => {
+  const runDue = async (expectedGeneration: number, atTurnEnd: boolean): Promise<void> => {
     const ctx = currentCtx;
     const ownerSession = currentSession;
-    if (!ctx || !ownerSession || generation !== expectedGeneration) return;
+    if (!ctx || !ownerSession || generation !== expectedGeneration || nextWakeAt === undefined) return;
 
     try {
+      if (nextWakeAt > Date.now()) {
+        // A capped long-delay timer (or an early timer tick) still needs rearming.
+        if (!atTurnEnd) await refresh(ctx, expectedGeneration);
+        return;
+      }
+      if (!canDeliver(ctx, atTurnEnd)) return;
       const claimed = await mutateStore((store) => {
+        if (generation !== expectedGeneration || currentSession !== ownerSession || !canDeliver(ctx, atTurnEnd)) return [];
         const now = Date.now();
         const nowIso = new Date(now).toISOString();
         const nextMonitors: Monitor[] = [];
@@ -439,7 +470,9 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
             monitor.dueAt = nowIso;
             clearClaim(monitor);
           }
-          if (monitor.status !== "scheduled" || Date.parse(monitor.dueAt) > now) {
+          // One reminder per boundary avoids building our own backlog in
+          // one-at-a-time steering mode.
+          if (due.length > 0 || monitor.status !== "scheduled" || Date.parse(monitor.dueAt) > now) {
             nextMonitors.push(monitor);
             continue;
           }
@@ -460,7 +493,7 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
 
       for (const monitor of claimed) {
         if (generation !== expectedGeneration || currentSession !== ownerSession) break;
-        await deliverClaimed(monitor, expectedGeneration);
+        await deliverClaimed(monitor, expectedGeneration, atTurnEnd);
       }
       await refresh(ctx, expectedGeneration);
     } catch (error) {
@@ -468,6 +501,13 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
       setFooter(ctx, { status: "error" });
       console.error(`[task-monitor] Due processing failed: ${errorMessage(error)}`);
     }
+  };
+
+  const processDue = (expectedGeneration: number, atTurnEnd = false): Promise<void> => {
+    // A boundary handler must await any timer already in flight before checking
+    // again, so its steer is submitted before Pi advances to the next turn.
+    dueProcessing = dueProcessing.then(() => runDue(expectedGeneration, atTurnEnd));
+    return dueProcessing;
   };
 
   const transferMonitors = async (source: string, target: string): Promise<void> => {
@@ -545,6 +585,7 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
 
         case "reschedule": {
           const dueAt = dueAfter(params.after);
+          const prompt = params.prompt === undefined ? undefined : requiredText(params.prompt, "prompt");
           const outcome = await mutateStore((store) => {
             const monitor = findOwnedMonitor(store, ownerSession, { id: params.id, name: params.name });
             if (monitor.checkCount >= monitor.maxChecks) {
@@ -553,6 +594,7 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
               return { result: "error" as const, name: monitor.name };
             }
             monitor.dueAt = dueAt;
+            if (prompt !== undefined) monitor.prompt = prompt;
             monitor.status = "scheduled";
             clearClaim(monitor);
             return { monitor: { ...monitor } };
@@ -645,8 +687,30 @@ export default function taskMonitorExtension(pi: ExtensionAPI) {
     },
   });
 
+  pi.on("agent_start", async (_event, ctx) => {
+    if (!deliveryPaused) return;
+    deliveryPaused = false;
+    await refresh(ctx);
+  });
+
+  pi.on("turn_end", async (event) => {
+    if (event.message.role === "assistant"
+      && (event.message.stopReason === "error" || event.message.stopReason === "aborted")) {
+      // Do not turn an interrupted response into an unsolicited restart.
+      deliveryPaused = true;
+      clearTimer();
+      return;
+    }
+    await processDue(generation, true);
+  });
+
+  pi.on("agent_settled", async () => {
+    await processDue(generation);
+  });
+
   pi.on("session_start", async (event, ctx) => {
     generation += 1;
+    deliveryPaused = false;
     const expectedGeneration = generation;
     clearTimer();
     currentCtx = ctx;

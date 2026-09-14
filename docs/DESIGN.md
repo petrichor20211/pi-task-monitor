@@ -29,7 +29,7 @@ task_monitor
 | 操作 | 作用 |
 |---|---|
 | `start` | 创建 monitor |
-| `reschedule` | 为现有 monitor 设置下次检查时间 |
+| `reschedule` | 为现有 monitor 设置下次检查时间；可同时更新 prompt |
 | `complete` | 结束 monitor，并记录结果为 `done` 或 `error` |
 | `cancel` | 取消 monitor |
 | `list` | 列出当前 session 的活跃 monitor |
@@ -55,6 +55,8 @@ task_monitor
   "after": "5m"
 }
 ```
+
+`reschedule` 传入非空 `prompt` 时替换检查说明；省略时保留原说明，空白说明报错。
 
 完成示例：
 
@@ -94,7 +96,7 @@ scheduled → delivering → waiting → scheduled
 
 ## 唤醒
 
-Monitor 到期时先原子声明本次检查，再向 Pi 注入包含任务名称的检查消息。TUI 使用任务名称渲染到期消息：
+Monitor 到期后，等待可投递时机，再原子声明本次检查。实际发送前持锁重新核对 monitor 的所属 session、claim 和当前投递条件，使用最新检查说明向 Pi 注入包含任务名称的检查消息。TUI 使用任务名称渲染到期消息：
 
 ```text
 [•]   due  hotword-pre-asr-e2e
@@ -109,7 +111,15 @@ Agent 检查后调用 `task_monitor`：
 - 异常结束：complete，result 为 error
 - 终止监控：cancel
 
-Pi 空闲时立即开始检查；Pi 正在工作时将检查作为 follow-up 排队。
+Pi 空闲时开始检查；Pi 正在工作时，到期记录仍保留在 store 中，不提前声明检查或塞入 follow-up 队列。在正常 `turn_end`（包括本轮工具执行结束）重新读取最新状态，通过 steer 投递，避免等整个工具循环结束才处理。运行中的工具不会被打断。
+
+- 每个边界最多投递一个 monitor，避免本扩展在 one-at-a-time 模式下自行积压多条提醒；Pi 暴露的待处理消息优先。
+- 忙时到期不重设零延时 timer；记录下一唤醒时间，由 `turn_end` 或空闲的 `agent_settled` 接续处理。
+- timer 与边界处理串行化；等待锁后再次核对状态。已 complete/cancel 的记录不会再投递；尚未投递就 reschedule 的记录使用新时间和新说明。
+- 发送前发现当前不再适合投递时，释放本次 claim 并回退本次 checkCount。
+- assistant response 以 error/aborted 结束时暂停自动投递，直到新的 agent run 或 session reload，避免立即自动重启。
+
+边界 steer 依赖 Pi 在 `turn_end` handler 返回后读取 steering 队列。`hasPendingMessages()` 在当前 Pi 中反映用户消息队列，不包含其他扩展直接注入的 custom message；本扩展不接管其他扩展的队列。`sendMessage` 为 fire-and-forget，无法确认最终消费或捕获异步发送失败。旧实现已经进入 Pi 队列的提醒不能通过修改 monitor store 撤回。
 
 ## Session 延续
 
@@ -137,7 +147,7 @@ Monitor 归属于创建它的 session。
 5. 原子替换状态文件。
 6. 释放文件锁。
 
-到期声明记录执行者和声明时间，确保多个 Pi 进程只投递一次检查。
+到期声明记录执行者和声明时间，防止正常情况下多个 Pi 进程同时声明同一检查。声明超时仍沿用 lease 恢复机制；进程崩溃或发送后落盘失败时不保证严格 exactly-once。
 
 ## TUI 显示
 
